@@ -1,15 +1,15 @@
 name: Instagram 每日归档
 
-# 定时：北京时间每天 06:18（UTC 22:18），另可手动触发试跑
+# 触发方式：只用 workflow_dispatch（由 cron-job.org 外部定时器准点调用）
+# 原因：GitHub 自带 schedule 在低活跃仓库会整日丢事件、或延迟 5-8 小时，
+#      本账号的 dumate-daily 已实测踩过这个坑，改用外部调度才可靠。
 on:
-  schedule:
-    - cron: '18 22 * * *'
   workflow_dispatch:
     inputs:
       max:
         description: '本轮最多处理条数（试跑填 2，全量填 400）'
         required: false
-        default: '50'
+        default: '30'
       engine:
         description: '引擎（固定 apify，其余仅兼容保留）'
         required: false
@@ -50,7 +50,7 @@ jobs:
       - name: 运行归档脚本
         env:
           IG_URL: ${{ vars.IG_URL }}
-          MAX_PER_RUN: ${{ inputs.max || '50' }}
+          MAX_PER_RUN: ${{ inputs.max || '30' }}
           ENGINE: ${{ inputs.engine || 'apify' }}
           MAX_SPEND_USD: ${{ inputs.spend_cap || '4.5' }}
           RUN_CHARGE_CAP: ${{ vars.RUN_CHARGE_CAP || '1.5' }}
@@ -58,6 +58,7 @@ jobs:
           WANT_IMAGES: ${{ vars.WANT_IMAGES || '1' }}
           INCREMENTAL: ${{ vars.INCREMENTAL || '1' }}
           SINCE_DAYS: ${{ vars.SINCE_DAYS || '30' }}
+          NOTIFY_POLICY: ${{ vars.NOTIFY_POLICY || 'new' }}
           WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
           WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
           WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
