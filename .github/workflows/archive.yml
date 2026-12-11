@@ -7,13 +7,17 @@ on:
   workflow_dispatch:
     inputs:
       max:
-        description: '本轮最多处理条数（试跑填 2）'
+        description: '本轮最多处理条数（试跑填 2，全量填 400）'
         required: false
-        default: '30'
+        default: '50'
       engine:
-        description: '引擎：apify / cobalt / direct / auto'
+        description: '引擎（固定 apify，其余仅兼容保留）'
         required: false
         default: 'apify'
+      spend_cap:
+        description: '累计花费硬上限（美元）'
+        required: false
+        default: '4.5'
 
 # 公开仓库无限分钟；提交 state/history 需写权限
 permissions:
@@ -26,7 +30,7 @@ concurrency:
 jobs:
   archive:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 350
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
@@ -46,15 +50,18 @@ jobs:
       - name: 运行归档脚本
         env:
           IG_URL: ${{ vars.IG_URL }}
-          MAX_PER_RUN: ${{ inputs.max || '30' }}
+          MAX_PER_RUN: ${{ inputs.max || '50' }}
           ENGINE: ${{ inputs.engine || 'apify' }}
+          MAX_SPEND_USD: ${{ inputs.spend_cap || '4.5' }}
+          RUN_CHARGE_CAP: ${{ vars.RUN_CHARGE_CAP || '1.5' }}
+          RESULTS_TYPE: ${{ vars.RESULTS_TYPE || 'posts' }}
+          WANT_IMAGES: ${{ vars.WANT_IMAGES || '1' }}
           WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
           WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
           WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
           APIFY_ACTOR: ${{ vars.APIFY_ACTOR }}
-          COBALT_INSTANCES: ${{ secrets.COBALT_INSTANCES }}
         run: python main.py
 
       - name: 提交增量状态
