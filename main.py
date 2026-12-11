@@ -60,8 +60,8 @@ APIFY_TOKEN = os.environ.get("APIFY_TOKEN", "")
 COBALT_INSTANCES = [s.strip().rstrip("/") for s in os.environ.get("COBALT_INSTANCES", "").split(",") if s.strip()]
 PROXY_URL = os.environ.get("PROXY_URL", "").strip()
 
-# Apify actor 可换：官方 instagram-scraper，或更便宜的 apidojo/instagram-scraper
-APIFY_ACTOR = os.environ.get("APIFY_ACTOR", "apify~instagram-scraper").strip() or "apify~instagram-scraper"
+# Apify actor：实测 apify~instagram-scraper 可用（ID shu8hvrXbJbY3Eb9W）
+APIFY_ACTOR = os.environ.get("APIFY_ACTOR", "").strip() or "apify~instagram-scraper"
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 BJ = timezone(timedelta(hours=8))
@@ -153,18 +153,21 @@ def apify_fetch(username: str, limit: int) -> tuple[list[dict], str]:
         "addParentData": False,
     }
     try:
+        # 用 run-sync-get-dataset-items：直接返回 items 数组（已实测 201 + list）
         r = requests.post(
-            f"https://api.apify.com/v2/acts/{APIFY_ACTOR}/runs-sync",
-            params={"token": APIFY_TOKEN, "waitSecs": "300", "format": "json"},
+            f"https://api.apify.com/v2/acts/{APIFY_ACTOR}/run-sync-get-dataset-items",
+            params={"token": APIFY_TOKEN},
             json=payload,
             timeout=420,
         )
         if r.status_code not in (200, 201):
             return [], f"HTTP {r.status_code}: {r.text[:200]}"
         body = r.json()
-        items = (body.get("data") or {}).get("items")
-        if items is None:
-            items = body.get("items") or []
+        # 正常是 list；兼容包了一层的返回
+        if isinstance(body, list):
+            items = body
+        else:
+            items = (body.get("data") or {}).get("items") or body.get("items") or []
         log(f"Apify 返回 {len(items)} 条原始 items")
         return items, ""
     except Exception as e:
