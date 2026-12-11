@@ -168,7 +168,8 @@ def _apify_call(actor: str, username: str, limit: int, charge_cap: float) -> tup
             f"https://api.apify.com/v2/acts/{actor}/run-sync-get-dataset-items",
             params={"token": APIFY_TOKEN, "maxTotalChargeUsd": f"{charge_cap:.2f}"},
             json=payload,
-            timeout=1200,
+            # 480s：actor 跑完才返回。设太长（曾用 1200）会让一个坏 actor 空耗 20 分钟。
+            timeout=480,
         )
         if r.status_code not in (200, 201):
             return [], f"HTTP {r.status_code}: {r.text[:200]}"
@@ -203,9 +204,11 @@ def apify_fetch(username: str, limit: int, charge_cap: float) -> tuple[list[dict
         log(f"增量过滤 until={since}（更早的帖子不计费）")
 
     chain = [APIFY_ACTOR]
-    # 便宜档失败后补官方档（若配置的本身不是官方）
-    if "apify~instagram-scraper" not in APIFY_ACTOR:
-        chain.append("apify~instagram-scraper")
+    # 【顺序很重要】官方档放最前面：实测 2026-12-11 便宜档 apidojo 已对所有请求
+    # 返回 noResults（不报错、静默失效、白等超时），放第一会浪费数分钟。
+    # 仍保留它作尾位，万一官方档出问题还有便宜兜底。
+    if APIFY_ACTOR != "apify~instagram-scraper":
+        chain = ["apify~instagram-scraper", APIFY_ACTOR]
 
     errors = []
     for i, actor in enumerate(chain):
