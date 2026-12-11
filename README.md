@@ -4,6 +4,28 @@ Instagram 公开账号视频自动归档 · GitHub Actions 云端挂机 · 无 C
 
 对标本账号下的 [douyin-daily](https://github.com/adgykun/douyin-daily)，把抖音那套「云端定时抓取 → 网盘归档 → 飞书战报 → 增量去重」的骨架，换成 Instagram 的免费引擎链。
 
+> [!IMPORTANT]
+> **2026-12-11 实测结论（推翻了原先的「免费链」设想）**
+>
+> 在 GitHub Actions 机房 IP 与本机双环境实测，以下路线**全部失效**：
+>
+> | 路线 | 结果 |
+> |---|---|
+> | IG `web_profile_info` 匿名 API | HTTP 429 |
+> | IG `graphql` 查询 | HTTP 401 `require_login` |
+> | imginn | HTTP 403（已封） |
+> | imgsed / picuki / pixwox | HTTP 403 |
+> | dumpor / greatfon | 200 但是空壳 SPA，XHR 无数据 |
+> | RSSHub 公共实例 | 403 / 503 |
+> | cobalt 公共实例 | 要求 JWT 鉴权 或 Cloudflare 403 |
+>
+> **只有 Apify 可用**：它用 `x-access-key` 鉴权、不依赖 IP 信誉，
+> 且一次调用同时返回 `shortCode` + `videoUrl`，免去单独的取流层。
+> 因此本项目默认引擎是 `apify`，`cobalt` / `direct` 仅作为历史保留。
+>
+> **另实测**：目标账号 `nadiia_fedoriak` 的视频源最高就是 **720×1280**（H.264），
+> 不存在 1080 档。想要 1080 只能换博主，工具无法把 720 变成 1080。
+
 ## 这个项目能干什么
 
 - 定时（每天一次）自动发现目标博主的新帖子，只抓视频
