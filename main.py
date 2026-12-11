@@ -270,14 +270,21 @@ def download(url: str, dest: Path) -> bool:
     try:
         with requests.get(url, stream=True, timeout=90,
                           headers={"User-Agent": UA}, proxies=PROXIES) as r:
-            r.raise_for_status()
+            if r.status_code != 200:
+                log(f"  下载被拒 HTTP {r.status_code}")
+                return False
             with open(dest, "wb") as f:
                 for chunk in r.iter_content(chunk_size=1 << 20):
                     if chunk:
                         f.write(chunk)
-        return dest.stat().st_size > 0
+        size = dest.stat().st_size
+        if size == 0:
+            log("  下载得到空文件")
+            return False
+        log(f"  下载完成 {size/1024:.0f}KB")
+        return True
     except Exception as e:
-        log(f"下载失败: {e}")
+        log(f"  下载异常 {type(e).__name__}: {e}")
         return False
 
 
@@ -295,11 +302,16 @@ def webdav_mkdir(path: str) -> None:
 def webdav_put(local: Path, remote_name: str) -> bool:
     try:
         url = WEBDAV_URL + "/" + quote(remote_name)
+        size = local.stat().st_size
         with open(local, "rb") as f:
             r = requests.put(url, data=f, auth=(WEBDAV_USER, WEBDAV_PASS), timeout=300)
-        return r.status_code in (200, 201, 204)
+        if r.status_code in (200, 201, 204):
+            log(f"  上传成功 {size/1024/1024:.1f}MB -> {remote_name}")
+            return True
+        log(f"  上传被拒 HTTP {r.status_code}: {r.text[:200]}")
+        return False
     except Exception as e:
-        log(f"WebDAV 上传失败: {e}")
+        log(f"  WebDAV 异常 {type(e).__name__}: {e}")
         return False
 
 
