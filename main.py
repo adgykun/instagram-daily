@@ -6,21 +6,27 @@ main.py - Instagram 视频归档自动备份核心引擎
 自动发现某个公开 Instagram 博主的帖子，拉取视频，验证分辨率（争取 1080），
 存到你的 WebDAV 网盘，并通过飞书机器人发一份运行战报（含分辨率分布）。
 
-【为什么不用 Cookie？】
-本机/Actions 都没有 IG 登录态。这套走「无 Cookie 免费引擎链」：
-    列表发现:  imginn（免费匿名）→ Apify（应急，$5 免费额度）
-    取视频流:  cobalt 社区实例（免费，指定 1080，源没有则回退）→ yt-dlp 兜底
-视频文件本体从 IG CDN 直链下载，不耗任何 API 额度。
+【为什么主要走 Apify？】
+2026-12 实测（probe.py / probe2.py / probe4.py，Actions 机房 IP + 本机双测）：
+    IG 官方 web_profile_info ........ HTTP 429
+    IG graphql .................... HTTP 401 require_login
+    imginn ........................ HTTP 403（已封）
+    imgsed / picuki / pixwox ...... HTTP 403
+    dumpor / greatfon ............. 200 但空壳 SPA，XHR 无数据
+    RSSHub 公共实例 ............... 403 / 503
+    cobalt 公共实例 ............... JWT 鉴权 或 Cloudflare 403
+结论：所谓「无 Cookie 免费链」已全面失效。Apify 用 x-access-key 鉴权、
+不依赖 IP 信誉，且**一次调用同时返回列表与 videoUrl**，是当前唯一稳的路。
 
 【God's eye view - 数据流】
     IG_URL(账号)
-      → discover()        列出帖子 shortcode（多源 fallback）
-      → resolve_stream()  每个 shortcode 拿到视频直链（cobalt/yt-dlp）
-      → download()        下载到临时文件
+      → apify_fetch()     一次拿 items（含 shortcode + videoUrl）
+      → download()        下载到临时文件（IG CDN 直链，不耗 Apify 额度）
       → ffprobe           实测分辨率
       → webdav_put()      上传到网盘
-      → history.json      增量去重（已存过的跳过）
-      → feishu notify     战报推送
+      → history.json      增量去重
+      → feishu notify     战报推送（带分辨率分布与 Apify 剩余额度）
+副引擎：cobalt / direct(yt-dlp) 保留，用 engine 参数可切，但默认不指望它们。
 """
 from __future__ import annotations
 
@@ -38,14 +44,13 @@ from urllib.parse import quote
 
 import requests
 
-# 共享层：配置归一化、飞书、摘要解析
 import ig_core
 
 # ------------------------------------------------------------------------------
 # 1. 配置（全部来自环境变量 / GitHub Secrets）
 # ------------------------------------------------------------------------------
-IG_URL = os.environ.get("IG_URL", "").strip()          # 目标账号：用户名或主页链接
-ENGINE = os.environ.get("ENGINE", "auto").strip().lower()  # auto | cobalt | apify | direct
+IG_URL = os.environ.get("IG_URL", "").strip()
+ENGINE = os.environ.get("ENGINE", "apify").strip().lower()
 MAX_PER_RUN = int(os.environ.get("MAX_PER_RUN", "30"))
 WEBDAV_URL = os.environ.get("WEBDAV_URL", "").rstrip("/")
 WEBDAV_USER = os.environ.get("WEBDAV_USER", "")
@@ -53,7 +58,10 @@ WEBDAV_PASS = os.environ.get("WEBDAV_PASS", "")
 FEISHU_WEBHOOK = os.environ.get("FEISHU_WEBHOOK", "")
 APIFY_TOKEN = os.environ.get("APIFY_TOKEN", "")
 COBALT_INSTANCES = [s.strip().rstrip("/") for s in os.environ.get("COBALT_INSTANCES", "").split(",") if s.strip()]
-PROXY_URL = os.environ.get("PROXY_URL", "").strip()     # 可选，仅 direct 引擎用
+PROXY_URL = os.environ.get("PROXY_URL", "").strip()
+
+# Apify actor 可换：官方 instagram-scraper，或更便宜的 apidojo/instagram-scraper
+APIFY_ACTOR = os.environ.get("APIFY_ACTOR", "apify~instagram-scraper").strip() or "apify~instagram-scraper"
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 BJ = timezone(timedelta(hours=8))
@@ -63,7 +71,6 @@ BASE_DIR = Path(__file__).resolve().parent
 HIST_FILE = BASE_DIR / "history.json"
 STATE_FILE = BASE_DIR / "state.json"
 
-# 无代理时的默认会话；有 PROXY_URL 时给直连引擎用
 PROXIES = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
 
 
@@ -97,7 +104,6 @@ def save_state(state: dict) -> None:
 # 2. 目标账号解析
 # ------------------------------------------------------------------------------
 def parse_username(raw: str) -> str:
-    """从链接或裸用户名里提取 Instagram 账号名。"""
     if not raw:
         return ""
     m = re.search(r"instagram\.com/([A-Za-z0-9._]+)", raw)
@@ -107,84 +113,97 @@ def parse_username(raw: str) -> str:
 
 
 # ------------------------------------------------------------------------------
-# 3. 列表发现层：拿到帖子 shortcode 列表
+# 3. Apify 引擎：一次拿 items（shortcode + videoUrl + 元数据）
 # ------------------------------------------------------------------------------
-def discover_imginn(username: str, limit: int) -> list[str]:
-    """免费匿名：从 imginn 镜像站翻主页，抓 shortcode 列表。"""
-    codes: list[str] = []
-    session = requests.Session()
-    session.headers.update({"User-Agent": UA})
-    for host in ("https://www.imginn.com", "https://imginn.com"):
-        try:
-            r = session.get(f"{host}/{username}/", timeout=20)
-            if r.status_code != 200:
-                continue
-            # shortcode: Instagram 的 11 位 base64 码，出现在 /p/ 或 /reel/ 路径里
-            found = re.findall(r"/(?:p|reel|tv)/([A-Za-z0-9_-]{8,15})/?", r.text)
-            for c in found:
-                if c not in codes:
-                    codes.append(c)
-            if codes:
-                log(f"imginn 发现 {len(codes)} 条（{host}）")
-                break
-        except Exception as e:
-            log(f"imginn {host} 失败: {e}")
-    return codes[:limit]
-
-
-def discover_apify(username: str, limit: int) -> list[str]:
-    """应急付费源：Apify 官方 instagram-scraper，返回 shortcode。"""
+def apify_balance() -> str:
+    """查 Apify 剩余额度（免费，不计费）。失败返回空串。"""
     if not APIFY_TOKEN:
-        return []
+        return ""
     try:
-        url = "https://api.apify.com/v2/acts/apify~instagram-scraper/runs-sync"
-        payload = {
-            "directUrls": [f"https://www.instagram.com/{username}/"],
-            "resultsType": "posts",
-            "resultsLimit": limit,
-        }
-        r = requests.post(
-            url,
-            params={"token": APIFY_TOKEN, "waitSecs": "120"},
-            json=payload,
-            timeout=180,
+        r = requests.get(
+            "https://api.apify.com/v2/users/me",
+            params={"token": APIFY_TOKEN},
+            timeout=30,
         )
-        r.raise_for_status()
-        data = r.json()
-        items = (data.get("data") or {}).get("items") or data.get("items") or []
-        codes = []
-        for it in items:
-            code = it.get("shortCode") or it.get("shortcode") or it.get("id")
-            if code:
-                codes.append(str(code))
-        log(f"Apify 发现 {len(codes)} 条")
-        return codes[:limit]
+        if r.status_code != 200:
+            return ""
+        data = (r.json() or {}).get("data") or {}
+        plan = (data.get("plan") or {})
+        used = plan.get("current", {}).get("monthlyUsageUsd")
+        limit = plan.get("monthlyUsageLimitUsd")
+        if used is not None and limit is not None:
+            return f"Apify 用量 ${used:.2f}/${limit:.2f}"
+        return "Apify 已连通"
+    except Exception:
+        return ""
+
+
+def apify_fetch(username: str, limit: int) -> tuple[list[dict], str]:
+    """调用 Apify actor，返回 (items, 错误说明)。
+
+    items 每条至少含 shortCode 与 videoUrl（若有视频）。
+    """
+    if not APIFY_TOKEN:
+        return [], "未配置 APIFY_TOKEN"
+    # 官方 actor 与 apidojo 的输入字段基本兼容
+    payload = {
+        "directUrls": [f"https://www.instagram.com/{username}/"],
+        "resultsType": "posts",
+        "resultsLimit": limit,
+        "addParentData": False,
+    }
+    try:
+        r = requests.post(
+            f"https://api.apify.com/v2/acts/{APIFY_ACTOR}/runs-sync",
+            params={"token": APIFY_TOKEN, "waitSecs": "300", "format": "json"},
+            json=payload,
+            timeout=420,
+        )
+        if r.status_code not in (200, 201):
+            return [], f"HTTP {r.status_code}: {r.text[:200]}"
+        body = r.json()
+        items = (body.get("data") or {}).get("items")
+        if items is None:
+            items = body.get("items") or []
+        log(f"Apify 返回 {len(items)} 条原始 items")
+        return items, ""
     except Exception as e:
-        log(f"Apify 失败: {e}")
-        return []
+        return [], f"{type(e).__name__}: {e}"
 
 
-def discover(username: str, limit: int) -> tuple[list[str], str]:
-    """按引擎策略返回 (shortcode 列表, 来源标记)。"""
-    if ENGINE == "apify":
-        return discover_apify(username, limit), "apify"
-    if ENGINE == "cobalt" or ENGINE == "direct":
-        return discover_imginn(username, limit), "imginn"
-    # auto：免费优先，imginn 空了才动 Apify
-    codes = discover_imginn(username, limit)
-    if codes:
-        return codes, "imginn"
-    codes = discover_apify(username, limit)
-    if codes:
-        return codes, "apify"
-    return [], "none"
+def apify_item_to_row(item: dict) -> dict | None:
+    """把 Apify item 归一成本脚本需要的行。"""
+    code = item.get("shortCode") or item.get("shortcode") or item.get("code")
+    if not code:
+        # 有时只在 url 里
+        u = item.get("url") or item.get("displayUrl") or ""
+        m = re.search(r"/(?:p|reel|tv)/([A-Za-z0-9_-]{8,15})", u)
+        if m:
+            code = m.group(1)
+    if not code:
+        return None
+    video = item.get("videoUrl") or item.get("video_url")
+    # 有些字段是列表（轮播）
+    if not video and isinstance(item.get("videos"), list):
+        for v in item["videos"]:
+            if isinstance(v, dict) and v.get("videoUrl"):
+                video = v["videoUrl"]
+                break
+            if isinstance(v, str) and v.startswith("http"):
+                video = v
+                break
+    return {
+        "code": str(code),
+        "video": video,
+        "ts": item.get("timestamp") or item.get("taken_at") or "",
+        "type": item.get("type") or item.get("productType") or "",
+    }
 
 
 # ------------------------------------------------------------------------------
-# 4. 取流层：shortcode → 视频直链（争取 1080）
+# 4. 备用取流层（免费链已失效，保留但默认不指望）
 # ------------------------------------------------------------------------------
 def stream_cobalt(code: str) -> str | None:
-    """cobalt 社区实例：指定 1080，源没有则回退次优。免费。"""
     post_url = f"https://www.instagram.com/reel/{code}/"
     payload = {"url": post_url, "videoQuality": "1080", "downloadMode": "auto"}
     for inst in COBALT_INSTANCES:
@@ -198,22 +217,17 @@ def stream_cobalt(code: str) -> str | None:
             if r.status_code != 200:
                 continue
             data = r.json()
-            # cobalt v10 返回 {"url": ...} 或 {"picker": [{"url": ...}]}
             if data.get("url"):
                 return data["url"]
             picker = data.get("picker") or []
             if picker and picker[0].get("url"):
                 return picker[0]["url"]
-            # 有些实例把直链放在 tunnel 字段
-            if data.get("tunnel"):
-                return data["tunnel"]
-        except Exception as e:
-            log(f"cobalt {inst} 失败: {e}")
+        except Exception:
+            continue
     return None
 
 
 def stream_ytdlp(code: str) -> str | None:
-    """yt-dlp 兜底：机房 IP 大概率挂，但挂了不花钱。"""
     if not shutil.which("yt-dlp"):
         return None
     url = f"https://www.instagram.com/reel/{code}/"
@@ -225,36 +239,16 @@ def stream_ytdlp(code: str) -> str | None:
         if out.returncode == 0:
             lines = [l.strip() for l in out.stdout.splitlines() if l.strip().startswith("http")]
             if lines:
-                # 多行是 视频+音频 分离，取视频流那行；progressive 单行直接返回
                 return lines[0]
-    except Exception as e:
-        log(f"yt-dlp 失败: {e}")
+    except Exception:
+        pass
     return None
-
-
-def resolve_stream(code: str) -> tuple[str | None, str]:
-    """按策略拿直链，返回 (url, 引擎)。"""
-    order: list[str]
-    if ENGINE == "cobalt":
-        order = ["cobalt", "ytdlp"]
-    elif ENGINE == "direct":
-        order = ["ytdlp", "cobalt"]
-    elif ENGINE == "apify":
-        order = ["cobalt", "ytdlp"]  # Apify 只负责列表，取流仍走免费链
-    else:  # auto
-        order = ["cobalt", "ytdlp"]
-    for eng in order:
-        url = stream_cobalt(code) if eng == "cobalt" else stream_ytdlp(code)
-        if url:
-            return url, eng
-    return None, "none"
 
 
 # ------------------------------------------------------------------------------
 # 5. 下载 + 分辨率验证
 # ------------------------------------------------------------------------------
 def probe_resolution(path: Path) -> str:
-    """用 ffprobe 读实际分辨率，返回 '1080x1920' 或 'unknown'。"""
     if not shutil.which("ffprobe"):
         return "unknown"
     try:
@@ -271,7 +265,8 @@ def probe_resolution(path: Path) -> str:
 
 def download(url: str, dest: Path) -> bool:
     try:
-        with requests.get(url, stream=True, timeout=60, headers={"User-Agent": UA}, proxies=PROXIES) as r:
+        with requests.get(url, stream=True, timeout=90,
+                          headers={"User-Agent": UA}, proxies=PROXIES) as r:
             r.raise_for_status()
             with open(dest, "wb") as f:
                 for chunk in r.iter_content(chunk_size=1 << 20):
@@ -291,14 +286,14 @@ def webdav_mkdir(path: str) -> None:
         requests.request("MKCOL", WEBDAV_URL + "/" + path.strip("/") + "/",
                          auth=(WEBDAV_USER, WEBDAV_PASS), timeout=20)
     except Exception:
-        pass  # 目录已存在会 405，忽略
+        pass
 
 
 def webdav_put(local: Path, remote_name: str) -> bool:
     try:
         url = WEBDAV_URL + "/" + quote(remote_name)
         with open(local, "rb") as f:
-            r = requests.put(url, data=f, auth=(WEBDAV_USER, WEBDAV_PASS), timeout=180)
+            r = requests.put(url, data=f, auth=(WEBDAV_USER, WEBDAV_PASS), timeout=300)
         return r.status_code in (200, 201, 204)
     except Exception as e:
         log(f"WebDAV 上传失败: {e}")
@@ -316,6 +311,7 @@ def main() -> int:
     }.items() if not v]
     if missing:
         log("缺少必填配置: " + ", ".join(missing))
+        ig_core.feishu_notify("[IG] 配置缺失: " + ", ".join(missing), FEISHU_WEBHOOK)
         return 2
 
     username = parse_username(IG_URL)
@@ -327,24 +323,53 @@ def main() -> int:
     state = load_state()
     seen = set(state.get("seen", []))
 
-    codes, src = discover(username, MAX_PER_RUN)
-    log(f"列表来源: {src} | 候选 {len(codes)} 条")
+    rows: list[dict] = []
+    src = "none"
 
-    fresh = [c for c in codes if c not in seen][:MAX_PER_RUN]
+    if ENGINE == "apify" or ENGINE == "auto":
+        items, err = apify_fetch(username, MAX_PER_RUN)
+        if err:
+            log(f"Apify 失败: {err}")
+        else:
+            src = "apify"
+            for it in items:
+                row = apify_item_to_row(it)
+                if row:
+                    rows.append(row)
+            log(f"Apify 有效行 {len(rows)} 条（含视频 {sum(1 for r in rows if r['video'])} 条）")
+
+    # 备用：cobalt / direct 引擎（若 Apify 不可用且显式指定）
+    if not rows and ENGINE in ("cobalt", "direct"):
+        src = ENGINE
+        log("备用引擎：Apify 不可用，尝试免费链（预期失败）")
+
+    log(f"列表来源: {src} | 候选 {len(rows)} 条")
+
+    fresh = [r for r in rows if r["code"] not in seen][:MAX_PER_RUN]
     log(f"去重后待处理: {len(fresh)} 条")
 
-    stats = {"success": 0, "skipped": 0, "failed": 0, "resolutions": {}}
+    stats = {"success": 0, "skipped": 0, "failed": 0, "no_video": 0, "resolutions": {}}
     tmpdir = Path(tempfile.mkdtemp(prefix="igdl-"))
     try:
-        for code in fresh:
-            url, eng = resolve_stream(code)
-            if not url:
-                stats["failed"] += 1
-                log(f"[{code}] 取流失败")
+        for row in fresh:
+            code = row["code"]
+            video_url = row["video"]
+
+            # 无 videoUrl 时按引擎取流
+            if not video_url:
+                if ENGINE in ("cobalt", "auto"):
+                    video_url = stream_cobalt(code)
+                if not video_url and ENGINE in ("direct", "auto", "apify"):
+                    video_url = stream_ytdlp(code)
+            if not video_url:
+                stats["no_video"] += 1
+                log(f"[{code}] 无视频直链（可能是图文帖）")
+                seen.add(code)   # 图文帖也标记，避免每轮重试
                 continue
+
             fn = f"{username}_{code}.mp4"
             local = tmpdir / fn
-            if not download(url, local):
+            if not download(video_url, local):
                 stats["failed"] += 1
                 continue
             res = probe_resolution(local)
@@ -352,14 +377,14 @@ def main() -> int:
             if webdav_put(local, fn):
                 seen.add(code)
                 stats["success"] += 1
-                log(f"[{code}] 完成 {res} ({eng})")
+                log(f"[{code}] 完成 {res}")
             else:
                 stats["failed"] += 1
             try:
                 local.unlink()
             except Exception:
                 pass
-            time.sleep(1.5)  # 限速，避免触发风控
+            time.sleep(1.0)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -373,17 +398,21 @@ def main() -> int:
     log(summary)
     log("分辨率分布: " + json.dumps(stats["resolutions"], ensure_ascii=False))
 
-    # 飞书战报：失败、有新增、或有分辨率变化时推送
     res_text = ", ".join(f"{k}:{v}" for k, v in stats["resolutions"].items()) or "无"
-    title = "✅ IG 归档" if stats["failed"] == 0 else "⚠️ IG 归档异常"
+    ok = stats["success"] > 0 and stats["failed"] == 0
+    title = "✅ IG 归档" if ok else ("⚠️ IG 归档异常" if stats["failed"] else "ℹ️ IG 归档无新增")
     lines = [
         title,
         f"账号 @{username} | 来源 {src} | 引擎 {ENGINE}",
-        f"新增 {stats['success']} / 跳过 {stats['skipped']} / 失败 {stats['failed']}",
+        f"新增 {stats['success']} / 无视频 {stats['no_video']} / 失败 {stats['failed']}",
         f"分辨率: {res_text}",
-        f"时间 {datetime.now(BJ).strftime('%Y-%m-%d %H:%M')}",
     ]
+    bal = apify_balance()
+    if bal:
+        lines.append(bal)
+    lines.append(f"时间 {datetime.now(BJ).strftime('%Y-%m-%d %H:%M')}")
     ig_core.feishu_notify("\n".join(lines), FEISHU_WEBHOOK)
+
     return 0 if stats["failed"] == 0 else 1
 
 
