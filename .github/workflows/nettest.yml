@@ -1,0 +1,47 @@
+name: 网络连通性测试
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nettest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 测试阿里云盘上传节点
+        run: |
+          echo "=== 1. DNS 解析 ==="
+          for h in cn-beijing-data.aliyundrive.net api.alipan.com auth.alipan.com; do
+            echo -n "  $h -> "
+            getent hosts $h || echo "解析失败"
+          done
+
+          echo ""
+          echo "=== 2. TCP 连通 + 延迟（各 5 次）==="
+          for h in cn-beijing-data.aliyundrive.net api.alipan.com; do
+            echo "  --- $h ---"
+            for i in 1 2 3 4 5; do
+              curl -o /dev/null -s -w "    try$i: connect=%{time_connect}s total=%{time_total}s code=%{http_code}\n" \
+                --max-time 15 "https://$h/" || echo "    try$i: 失败"
+            done
+          done
+
+          echo ""
+          echo "=== 3. 上传吞吐测试（1MB 到阿里云盘域名，看握手与首字节）==="
+          dd if=/dev/urandom of=/tmp/1mb.bin bs=1M count=1 2>/dev/null
+          curl -o /dev/null -s -w "  POST 1MB: code=%{http_code} time=%{time_total}s speed=%{speed_upload}B/s\n" \
+            --max-time 30 -X POST --data-binary @/tmp/1mb.bin \
+            "https://cn-beijing-data.aliyundrive.net/" || echo "  上传测试失败"
+
+          echo ""
+          echo "=== 4. 对照：InfiniCLOUD ==="
+          curl -o /dev/null -s -w "  aki.teracloud.jp: connect=%{time_connect}s total=%{time_total}s code=%{http_code}\n" \
+            --max-time 20 "https://aki.teracloud.jp/dav/" || echo "  失败"
+
+          echo ""
+          echo "=== 5. 本 runner 出口 IP ==="
+          curl -s --max-time 10 https://api.ipify.org || echo "获取失败"
+          echo ""
