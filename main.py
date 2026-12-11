@@ -435,7 +435,22 @@ def main() -> int:
     if usage_after:
         lines.append(f"Apify 本月 ${usage_after['used']:.3f}/${usage_after['limit']:.2f}")
     lines.append(datetime.now(BJ).strftime("%Y-%m-%d %H:%M"))
-    ig_core.feishu_notify("\n".join(lines), FEISHU_WEBHOOK)
+
+    # 推送策略：默认只在「有新内容」或「有失败」时打扰。
+    # 每天 0 条也推等于天天制造垃圾消息（该博主可能几个月不发帖）。
+    # NOTIFY_POLICY: new = 有新增或失败才推；always = 每次都推；fail = 只在失败时推
+    notify_policy = os.environ.get("NOTIFY_POLICY", "new").strip().lower()
+    should_notify = (
+        notify_policy == "always"
+        or (notify_policy == "fail" and stats["failed"] > 0)
+        or (stats["posts"] > 0)
+        or (stats["failed"] > 0)
+    )
+    if should_notify:
+        ig_core.feishu_notify("\n".join(lines), FEISHU_WEBHOOK)
+        log("飞书战报已推送")
+    else:
+        log("本轮无新增、无失败 → 静默（NOTIFY_POLICY=new）")
 
     return 0 if stats["failed"] == 0 else 1
 
