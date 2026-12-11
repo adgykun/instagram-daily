@@ -68,6 +68,13 @@ UNIT_PRICE = UNIT_PRICE_OF.get(APIFY_ACTOR, 0.00276)
 RESULTS_TYPE = os.environ.get("RESULTS_TYPE", "posts").strip() or "posts"
 WANT_IMAGES = os.environ.get("WANT_IMAGES", "1") not in ("0", "false", "False", "")
 
+# 增量核心：只返回比这个日期新的帖子，被过滤掉的不计费。
+# 支持相对值（7 days / 2 months）或绝对日期（2026-12-01）。
+# 这是避免"每次全扫都要重新付费"的关键参数。
+INCREMENTAL = os.environ.get("INCREMENTAL", "1") not in ("0", "false", "False", "")
+SINCE = os.environ.get("SINCE", "").strip()          # 显式指定则优先
+SINCE_DAYS = int(os.environ.get("SINCE_DAYS", "30"))  # 默认看最近 30 天
+
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 BJ = timezone(timedelta(hours=8))
 
@@ -139,9 +146,23 @@ def apify_fetch(username: str, limit: int, charge_cap: float) -> tuple[list[dict
         "resultsType": RESULTS_TYPE,
         "resultsLimit": limit,
     }
-    # apify 官方 actor 接受 addParentData；apidojo 不接受会报错，故只给官方加
+    # apify 官方 actor 接受 addParentData；apidojo 不接受会报错
     if "apify~" in APIFY_ACTOR:
         payload["addParentData"] = False
+    else:
+        # apidojo 用 startUrls
+        payload.pop("directUrls", None)
+        payload["startUrls"] = [f"https://www.instagram.com/{username}/"]
+        payload.pop("resultsType", None)
+
+    # 增量过滤：只取比 since 新的帖子，被过滤的不计费
+    since = SINCE
+    if not since and INCREMENTAL:
+        since = f"{SINCE_DAYS} days"
+    if since:
+        payload["until"] = since
+        log(f"增量过滤 until={since}（更早的帖子不计费）")
+
     try:
         r = requests.post(
             f"https://api.apify.com/v2/acts/{APIFY_ACTOR}/run-sync-get-dataset-items",
@@ -152,10 +173,14 @@ def apify_fetch(username: str, limit: int, charge_cap: float) -> tuple[list[dict
         if r.status_code not in (200, 201):
             return [], f"HTTP {r.status_code}: {r.text[:250]}"
         body = r.json()
-        items = body if isinstance(body, list) else (
+        raw = body if isinstance(body, list) else (
             (body.get("data") or {}).get("items") or body.get("items") or []
         )
-        log(f"Apify 返回 {len(items)} 条（actor={APIFY_ACTOR}）")
+        # 过滤掉 noResults 占位记录（不计费，但不是真实帖子）
+        items = [it for it in raw if not it.get("noResults")]
+        if len(items) != len(raw):
+            log(f"Apify 返回 {len(raw)} 条，其中 {len(raw) - len(items)} 条为 noResults 占位（不计费）")
+        log(f"Apify 有效 {len(items)} 条（actor={APIFY_ACTOR}）")
         return items, ""
     except Exception as e:
         return [], f"{type(e).__name__}: {e}"
