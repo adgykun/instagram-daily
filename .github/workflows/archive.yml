@@ -56,6 +56,8 @@ jobs:
           RUN_CHARGE_CAP: ${{ vars.RUN_CHARGE_CAP || '1.5' }}
           RESULTS_TYPE: ${{ vars.RESULTS_TYPE || 'posts' }}
           WANT_IMAGES: ${{ vars.WANT_IMAGES || '1' }}
+          INCREMENTAL: ${{ vars.INCREMENTAL || '1' }}
+          SINCE_DAYS: ${{ vars.SINCE_DAYS || '30' }}
           WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
           WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
           WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
