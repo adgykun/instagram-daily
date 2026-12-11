@@ -11,9 +11,9 @@ on:
         required: false
         default: '30'
       engine:
-        description: '引擎：auto / cobalt / direct'
+        description: '引擎：apify / cobalt / direct / auto'
         required: false
-        default: 'auto'
+        default: 'apify'
 
 # 公开仓库无限分钟；提交 state/history 需写权限
 permissions:
@@ -26,7 +26,7 @@ concurrency:
 jobs:
   archive:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
@@ -47,12 +47,13 @@ jobs:
         env:
           IG_URL: ${{ vars.IG_URL }}
           MAX_PER_RUN: ${{ inputs.max || '30' }}
-          ENGINE: ${{ inputs.engine || 'auto' }}
+          ENGINE: ${{ inputs.engine || 'apify' }}
           WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
           WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
           WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          APIFY_ACTOR: ${{ vars.APIFY_ACTOR }}
           COBALT_INSTANCES: ${{ secrets.COBALT_INSTANCES }}
         run: python main.py
 
