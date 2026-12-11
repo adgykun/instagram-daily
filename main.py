@@ -47,6 +47,11 @@ MAX_PER_RUN = int(os.environ.get("MAX_PER_RUN", "50"))
 WEBDAV_URL = os.environ.get("WEBDAV_URL", "").rstrip("/")
 WEBDAV_USER = os.environ.get("WEBDAV_USER", "")
 WEBDAV_PASS = os.environ.get("WEBDAV_PASS", "")
+
+# 存储后端：webdav（InfiniCLOUD，默认） | alipan（阿里云盘）
+STORAGE_BACKEND = os.environ.get("STORAGE_BACKEND", "webdav").strip().lower() or "webdav"
+ALIPAN_REFRESH_TOKEN = os.environ.get("ALIPAN_REFRESH_TOKEN", "").strip()
+ALIPAN_DIR = os.environ.get("ALIPAN_DIR", "instagram-daily").strip() or "instagram-daily"
 FEISHU_WEBHOOK = os.environ.get("FEISHU_WEBHOOK", "")
 APIFY_TOKEN = os.environ.get("APIFY_TOKEN", "")
 
@@ -138,52 +143,90 @@ def apify_usage() -> dict:
         return {}
 
 
-def apify_fetch(username: str, limit: int, charge_cap: float) -> tuple[list[dict], str]:
-    if not APIFY_TOKEN:
-        return [], "未配置 APIFY_TOKEN"
+def _apify_call(actor: str, username: str, limit: int, charge_cap: float) -> tuple[list[dict], str]:
+    """调单个 actor，返回 (有效 items, 错误说明)。"""
     payload = {
         "directUrls": [f"https://www.instagram.com/{username}/"],
         "resultsType": RESULTS_TYPE,
         "resultsLimit": limit,
     }
-    # apify 官方 actor 接受 addParentData；apidojo 不接受会报错
-    if "apify~" in APIFY_ACTOR:
+    if "apify~" in actor:
         payload["addParentData"] = False
     else:
-        # apidojo 用 startUrls
         payload.pop("directUrls", None)
         payload["startUrls"] = [f"https://www.instagram.com/{username}/"]
         payload.pop("resultsType", None)
 
-    # 增量过滤：只取比 since 新的帖子，被过滤的不计费
     since = SINCE
     if not since and INCREMENTAL:
         since = f"{SINCE_DAYS} days"
     if since:
         payload["until"] = since
-        log(f"增量过滤 until={since}（更早的帖子不计费）")
 
     try:
         r = requests.post(
-            f"https://api.apify.com/v2/acts/{APIFY_ACTOR}/run-sync-get-dataset-items",
+            f"https://api.apify.com/v2/acts/{actor}/run-sync-get-dataset-items",
             params={"token": APIFY_TOKEN, "maxTotalChargeUsd": f"{charge_cap:.2f}"},
             json=payload,
             timeout=1200,
         )
         if r.status_code not in (200, 201):
-            return [], f"HTTP {r.status_code}: {r.text[:250]}"
+            return [], f"HTTP {r.status_code}: {r.text[:200]}"
         body = r.json()
         raw = body if isinstance(body, list) else (
             (body.get("data") or {}).get("items") or body.get("items") or []
         )
-        # 过滤掉 noResults 占位记录（不计费，但不是真实帖子）
         items = [it for it in raw if not it.get("noResults")]
         if len(items) != len(raw):
-            log(f"Apify 返回 {len(raw)} 条，其中 {len(raw) - len(items)} 条为 noResults 占位（不计费）")
-        log(f"Apify 有效 {len(items)} 条（actor={APIFY_ACTOR}）")
+            log(f"  {actor.split('~')[-1]}: {len(raw)} 条中 {len(raw) - len(items)} 条为 noResults")
         return items, ""
     except Exception as e:
         return [], f"{type(e).__name__}: {e}"
+
+
+def apify_fetch(username: str, limit: int, charge_cap: float) -> tuple[list[dict], str]:
+    """多 actor 顺序 fallback。
+
+    【为什么必须 fallback】
+    2026-12-11 实测：apidojo（$0.60/千条，便宜 4.6 倍）突然开始对所有请求返回
+    {"noResults": true} 占位记录 —— 不报错、HTTP 201、计费 0。
+    若只看它，就会把"抓取坏了"误判成"博主今天没发帖"，永久静默失效。
+    官方 apify~instagram-scraper（$2.76/千条）同时实测正常。
+
+    所以策略：先试便宜档，拿不到就自动切官方档，并在日志里明确写出换了哪个。
+    """
+    if not APIFY_TOKEN:
+        return [], "未配置 APIFY_TOKEN"
+
+    since = SINCE or (f"{SINCE_DAYS} days" if INCREMENTAL else "")
+    if since:
+        log(f"增量过滤 until={since}（更早的帖子不计费）")
+
+    chain = [APIFY_ACTOR]
+    # 便宜档失败后补官方档（若配置的本身不是官方）
+    if "apify~instagram-scraper" not in APIFY_ACTOR:
+        chain.append("apify~instagram-scraper")
+
+    errors = []
+    for i, actor in enumerate(chain):
+        items, err = _apify_call(actor, username, limit, charge_cap)
+        tag = actor.split("~")[-1]
+        if err:
+            log(f"  [{i+1}/{len(chain)}] {tag} 失败: {err}")
+            errors.append(f"{tag}: {err}")
+            continue
+        if items:
+            log(f"  [{i+1}/{len(chain)}] {tag} 有效 {len(items)} 条")
+            return items, ""
+        # 0 条有效：可能是真没新帖，也可能是 actor 静默失效 → 换下一个验证
+        if i < len(chain) - 1:
+            log(f"  [{i+1}/{len(chain)}] {tag} 返回 0 条，换下一个 actor 复核")
+            errors.append(f"{tag}: 0 条")
+            continue
+        log(f"  [{i+1}/{len(chain)}] {tag} 返回 0 条（所有 actor 均无结果）")
+        return [], ""
+
+    return [], "; ".join(errors)
 
 
 # ------------------------------------------------------------------------------
@@ -324,20 +367,42 @@ def webdav_put(local: Path, remote_name: str) -> bool:
         return False
 
 
+def storage_put(local: Path, filename: str, subdir: str) -> bool:
+    """统一存储出口。STORAGE_BACKEND 决定写到哪。
+
+    webdav : InfiniCLOUD（原生 WebDAV，25GB）
+    alipan : 阿里云盘（2.4TB，网页 API 上传）
+    """
+    if STORAGE_BACKEND == "alipan":
+        try:
+            import alipan
+        except ImportError as e:
+            log(f"  无法加载 alipan 模块: {e}")
+            return False
+        return alipan.upload(str(local), filename, f"{ALIPAN_DIR}/{subdir}".strip("/"))
+    return webdav_put(local, f"{subdir}/{filename}")
+
+
 # ------------------------------------------------------------------------------
 # 5. 主流程
 # ------------------------------------------------------------------------------
 def main() -> int:
     log("=== Instagram 全类型归档开始 ===")
-    missing = [k for k, v in {
-        "IG_URL": IG_URL, "WEBDAV_URL": WEBDAV_URL,
-        "WEBDAV_USER": WEBDAV_USER, "WEBDAV_PASS": WEBDAV_PASS,
-        "APIFY_TOKEN": APIFY_TOKEN,
-    }.items() if not v]
+    required = {"IG_URL": IG_URL, "APIFY_TOKEN": APIFY_TOKEN}
+    if STORAGE_BACKEND == "alipan":
+        required["ALIPAN_REFRESH_TOKEN"] = ALIPAN_REFRESH_TOKEN
+    else:
+        required.update({
+            "WEBDAV_URL": WEBDAV_URL,
+            "WEBDAV_USER": WEBDAV_USER,
+            "WEBDAV_PASS": WEBDAV_PASS,
+        })
+    missing = [k for k, v in required.items() if not v]
     if missing:
         log("缺少必填配置: " + ", ".join(missing))
         ig_core.feishu_notify("[IG] 配置缺失: " + ", ".join(missing), FEISHU_WEBHOOK)
         return 2
+    log(f"存储后端: {STORAGE_BACKEND}" + (f" (目录 {ALIPAN_DIR})" if STORAGE_BACKEND == "alipan" else ""))
 
     username = parse_username(IG_URL)
     if not username:
@@ -395,7 +460,7 @@ def main() -> int:
                 if t["kind"] == "video":
                     res = probe_resolution(local)
                     stats["resolutions"][res] = stats["resolutions"].get(res, 0) + 1
-                if webdav_put(local, f"{subdir}/{fn}"):
+                if storage_put(local, fn, subdir):
                     ok_any = True
                     stats["bytes"] += size
                     if t["kind"] == "video":
@@ -430,7 +495,7 @@ def main() -> int:
         f"@{username} | {APIFY_ACTOR.split('~')[-1]} | 上限 {MAX_PER_RUN} 条",
         f"帖子 {stats['posts']} | 视频 {stats['videos']} | 图片 {stats['images']} | 失败 {stats['failed']}",
         f"分辨率: {', '.join(f'{k}:{v}' for k, v in stats['resolutions'].items()) or '无'}",
-        f"上传 {stats['bytes']/1024/1024:.1f} MB | 估算 ${est_spend:.3f}（单价 ${UNIT_PRICE:.5f}/条）",
+        f"上传 {stats['bytes']/1024/1024:.1f} MB → {STORAGE_BACKEND} | 估算 ${est_spend:.3f}",
     ]
     if usage_after:
         lines.append(f"Apify 本月 ${usage_after['used']:.3f}/${usage_after['limit']:.2f}")
