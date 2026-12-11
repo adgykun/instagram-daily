@@ -225,25 +225,36 @@ def probe_resolution(path: Path) -> str:
         return "unknown"
 
 
-def download(url: str, dest: Path) -> bool:
-    try:
-        with requests.get(url, stream=True, timeout=120,
-                          headers={"User-Agent": UA}) as r:
-            if r.status_code != 200:
-                log(f"  下载被拒 HTTP {r.status_code}")
-                return False
-            with open(dest, "wb") as f:
-                for chunk in r.iter_content(chunk_size=1 << 20):
-                    if chunk:
-                        f.write(chunk)
-        size = dest.stat().st_size
-        if size == 0:
-            log("  下载得到空文件")
-            return False
-        return True
-    except Exception as e:
-        log(f"  下载异常 {type(e).__name__}: {e}")
-        return False
+def download(url: str, dest: Path, retries: int = 4) -> bool:
+    """下载带指数退避重试：FB CDN 个别节点会短暂 Network unreachable。"""
+    last = ""
+    for attempt in range(retries):
+        try:
+            with requests.get(url, stream=True, timeout=120,
+                              headers={"User-Agent": UA}) as r:
+                if r.status_code != 200:
+                    last = f"HTTP {r.status_code}"
+                    time.sleep(2 ** attempt)
+                    continue
+                with open(dest, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=1 << 20):
+                        if chunk:
+                            f.write(chunk)
+            size = dest.stat().st_size
+            if size == 0:
+                last = "空文件"
+                time.sleep(2 ** attempt)
+                continue
+            return True
+        except Exception as e:
+            last = f"{type(e).__name__}"
+            try:
+                dest.unlink()
+            except Exception:
+                pass
+            time.sleep(2 ** attempt)
+    log(f"  下载失败({retries}次重试后) {last}")
+    return False
 
 
 def webdav_put(local: Path, remote_name: str) -> bool:
