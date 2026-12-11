@@ -356,6 +356,27 @@ def download(url: str, dest: Path, retries: int = 4) -> bool:
     return False
 
 
+_mkd_cache: set[str] = set()
+
+
+def webdav_mkdir(subdir: str) -> None:
+    """确保 WebDAV 子目录存在（同一进程内每个目录只 MKCOL 一次）。
+
+    InfiniCLOUD 对不存在的目录直接 PUT 会返回 403，所以必须先建。
+    目录已存在时 MKCOL 返回 405，属正常，忽略。
+    """
+    if not subdir or subdir in _mkd_cache:
+        return
+    _mkd_cache.add(subdir)
+    try:
+        r = requests.request("MKCOL", WEBDAV_URL + "/" + quote(subdir.strip("/")) + "/",
+                             auth=(WEBDAV_USER, WEBDAV_PASS), timeout=30)
+        if r.status_code not in (200, 201, 204, 405):
+            log(f"  建目录 {subdir} 返回 {r.status_code}（继续尝试上传）")
+    except Exception as e:
+        log(f"  建目录 {subdir} 异常 {type(e).__name__}: {e}")
+
+
 def webdav_put(local: Path, remote_name: str) -> bool:
     try:
         url = WEBDAV_URL + "/" + quote(remote_name)
@@ -383,6 +404,7 @@ def storage_put(local: Path, filename: str, subdir: str) -> bool:
             log(f"  无法加载 alipan 模块: {e}")
             return False
         return alipan.upload(str(local), filename, f"{ALIPAN_DIR}/{subdir}".strip("/"))
+    webdav_mkdir(subdir)
     return webdav_put(local, f"{subdir}/{filename}")
 
 
