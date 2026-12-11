@@ -1,24 +1,25 @@
 # -*- coding: utf-8 -*-
 """
-main.py - Instagram 全类型作品归档引擎（视频 / 图片 / 轮播）
+main.py - Instagram 全类型作品归档引擎
 
-【实测结论 2026-12-11】
-免费链全线失效（IG 匿名 API 429、imginn 403、cobalt 需 JWT），
-唯一可用的是 Apify：x-access-key 鉴权、不看 IP、一次返回列表+直链。
+【成本控制（核心）】
+两种 actor 输出结构不同，本脚本自适应：
 
-【防超支的三道保险】
-1. 账户级：Apify 免费档 maxMonthlyUsageUsd = $5，花满即停，无欠费风险。
-2. 运行级：每次调用带 maxTotalChargeUsd，硬性限制单次运行花费。
-3. 脚本级：本地累计估算花费，超过 MAX_SPEND_USD 立刻停止后续处理。
+  apidojo~instagram-scraper   $0.60/1k 条   ← 默认，最便宜
+      code / video.url / image.url / isVideo / isCarousel
+  apify~instagram-scraper     $2.76/1k 条   ← 备用，贵 4.6 倍
+      shortCode / videoUrl / displayUrl / childPosts
 
-【单价】$0.0023/条 × 1.2 平台加价 = $0.00276/条（PRICE_PER_DATASET_ITEM）
-【数据流】
-    IG_URL → apify_fetch() → 每条 item 分出 视频/图片/轮播
-      → 视频: videoUrl 下载 → ffprobe 验分辨率
-      → 图片: displayUrl / images[] 下载
-      → 轮播: 遍历 childPosts
-      → WebDAV 上传（按类型分子目录）
-      → history.json 去重 → 飞书战报
+355 条全量：便宜档约 $0.21，贵档约 $0.98。
+
+【为什么"看"也要钱】
+PRICE_PER_DATASET_ITEM 按返回结果条数计费，不是按视频数。
+去重只省下载流量，不省 Apify 额度 —— 所以每天增量要把 resultsLimit 压低。
+
+【三道防超支保险】
+1. 账户级：maxMonthlyUsageUsd=$5，免费档未绑卡，花满即停不欠费
+2. 运行级：maxTotalChargeUsd 参数（RUN_CHARGE_CAP）
+3. 脚本级：MAX_SPEND_USD 累计估算超限即停
 """
 from __future__ import annotations
 
@@ -48,16 +49,23 @@ WEBDAV_USER = os.environ.get("WEBDAV_USER", "")
 WEBDAV_PASS = os.environ.get("WEBDAV_PASS", "")
 FEISHU_WEBHOOK = os.environ.get("FEISHU_WEBHOOK", "")
 APIFY_TOKEN = os.environ.get("APIFY_TOKEN", "")
-APIFY_ACTOR = os.environ.get("APIFY_ACTOR", "").strip() or "apify~instagram-scraper"
 
-# 预算控制
-MAX_SPEND_USD = float(os.environ.get("MAX_SPEND_USD", "4.5"))       # 累计花费上限
-RUN_CHARGE_CAP = float(os.environ.get("RUN_CHARGE_CAP", "1.5"))     # 单次 Apify 调用上限
-UNIT_PRICE = 0.00276                                                 # 每条结果实测单价
+# 默认用便宜的 apidojo（$0.60/1k），可由变量覆盖为 apify~instagram-scraper
+APIFY_ACTOR = os.environ.get("APIFY_ACTOR", "").strip() or "apidojo~instagram-scraper"
 
-# 抓取范围：posts=全部作品，也可只抓 reels
+MAX_SPEND_USD = float(os.environ.get("MAX_SPEND_USD", "4.5"))
+RUN_CHARGE_CAP = float(os.environ.get("RUN_CHARGE_CAP", "1.5"))
+
+# 单价（含平台加价）
+UNIT_PRICE_OF = {
+    "apidojo~instagram-scraper": 0.00060,
+    "apify~instagram-scraper": 0.00276,
+    "apify~instagram-profile-scraper": 0.00276,
+    "apify~instagram-reel-scraper": 0.00276,
+}
+UNIT_PRICE = UNIT_PRICE_OF.get(APIFY_ACTOR, 0.00276)
+
 RESULTS_TYPE = os.environ.get("RESULTS_TYPE", "posts").strip() or "posts"
-# 是否下载图片/轮播里的图
 WANT_IMAGES = os.environ.get("WANT_IMAGES", "1") not in ("0", "false", "False", "")
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
@@ -104,7 +112,7 @@ def parse_username(raw: str) -> str:
 
 
 # ------------------------------------------------------------------------------
-# 2. Apify：账户用量查询（免费，不计费）
+# 2. Apify 用量查询（免费）
 # ------------------------------------------------------------------------------
 def apify_usage() -> dict:
     if not APIFY_TOKEN:
@@ -115,19 +123,14 @@ def apify_usage() -> dict:
         if r.status_code != 200:
             return {}
         d = (r.json() or {}).get("data") or {}
-        lim = d.get("limits") or {}
-        cur = d.get("current") or {}
         return {
-            "used": cur.get("monthlyUsageUsd", 0.0),
-            "limit": lim.get("maxMonthlyUsageUsd", 0.0),
+            "used": (d.get("current") or {}).get("monthlyUsageUsd", 0.0),
+            "limit": (d.get("limits") or {}).get("maxMonthlyUsageUsd", 0.0),
         }
     except Exception:
         return {}
 
 
-# ------------------------------------------------------------------------------
-# 3. Apify：拉取作品
-# ------------------------------------------------------------------------------
 def apify_fetch(username: str, limit: int, charge_cap: float) -> tuple[list[dict], str]:
     if not APIFY_TOKEN:
         return [], "未配置 APIFY_TOKEN"
@@ -135,80 +138,107 @@ def apify_fetch(username: str, limit: int, charge_cap: float) -> tuple[list[dict
         "directUrls": [f"https://www.instagram.com/{username}/"],
         "resultsType": RESULTS_TYPE,
         "resultsLimit": limit,
-        "addParentData": False,
     }
+    # apify 官方 actor 接受 addParentData；apidojo 不接受会报错，故只给官方加
+    if "apify~" in APIFY_ACTOR:
+        payload["addParentData"] = False
     try:
         r = requests.post(
             f"https://api.apify.com/v2/acts/{APIFY_ACTOR}/run-sync-get-dataset-items",
             params={"token": APIFY_TOKEN, "maxTotalChargeUsd": f"{charge_cap:.2f}"},
             json=payload,
-            timeout=900,
+            timeout=1200,
         )
         if r.status_code not in (200, 201):
-            return [], f"HTTP {r.status_code}: {r.text[:200]}"
+            return [], f"HTTP {r.status_code}: {r.text[:250]}"
         body = r.json()
         items = body if isinstance(body, list) else (
             (body.get("data") or {}).get("items") or body.get("items") or []
         )
-        log(f"Apify 返回 {len(items)} 条")
+        log(f"Apify 返回 {len(items)} 条（actor={APIFY_ACTOR}）")
         return items, ""
     except Exception as e:
         return [], f"{type(e).__name__}: {e}"
 
 
 # ------------------------------------------------------------------------------
-# 4. 把 item 拆成待下载任务（视频 / 图片 / 轮播子项）
+# 3. 归一化：两种 actor 结构都能解析
 # ------------------------------------------------------------------------------
-def split_item(item: dict) -> tuple[list[dict], str]:
-    """返回 (下载任务列表, shortCode)。
-
-    每个任务: {kind: 'video'|'image', url, suffix}
-    """
-    code = item.get("shortCode") or item.get("shortcode") or item.get("code") or ""
+def normalize_item(item: dict) -> tuple[str, list[dict]]:
+    """返回 (code, 任务列表)。任务: {kind: video|image, url, suffix}"""
+    # ---- code ----
+    code = (item.get("shortCode") or item.get("shortcode")
+            or item.get("code") or "")
     if not code:
-        u = item.get("url") or ""
+        u = item.get("url") or item.get("inputUrl") or ""
         m = re.search(r"/(?:p|reel|tv)/([A-Za-z0-9_-]{8,15})", u)
         if m:
             code = m.group(1)
     if not code:
-        return [], ""
+        return "", []
 
     tasks: list[dict] = []
 
-    # 轮播：优先处理 childPosts
+    # ---- apify 官方结构：childPosts 轮播 ----
     children = item.get("childPosts") or item.get("child_posts") or []
-    if children:
+    if isinstance(children, list) and children:
         for i, ch in enumerate(children):
             if not isinstance(ch, dict):
                 continue
-            if ch.get("videoUrl"):
-                tasks.append({"kind": "video", "url": ch["videoUrl"], "suffix": f"_c{i + 1}"})
+            v = ch.get("videoUrl") or ch.get("video_url")
+            if not v:
+                vv = ch.get("video")
+                if isinstance(vv, dict):
+                    v = vv.get("url")
+            if v:
+                tasks.append({"kind": "video", "url": v, "suffix": f"_c{i+1}"})
             elif WANT_IMAGES:
                 img = ch.get("displayUrl") or ch.get("display_url")
+                if not img:
+                    ii = ch.get("image")
+                    if isinstance(ii, dict):
+                        img = ii.get("url")
                 if img:
-                    tasks.append({"kind": "image", "url": img, "suffix": f"_c{i + 1}"})
+                    tasks.append({"kind": "image", "url": img, "suffix": f"_c{i+1}"})
         if tasks:
-            return tasks, code
+            return code, tasks
 
-    # 普通单帖
-    if item.get("videoUrl"):
-        tasks.append({"kind": "video", "url": item["videoUrl"], "suffix": ""})
+    # ---- apidojo 结构：video / image 是对象 ----
+    video = item.get("videoUrl") or item.get("video_url")
+    if not video:
+        v = item.get("video")
+        if isinstance(v, dict):
+            video = v.get("url")
+        elif isinstance(v, str):
+            video = v
+
+    images = item.get("images")
+    if video:
+        tasks.append({"kind": "video", "url": video, "suffix": ""})
+        # 视频封面也存一张（可选，图集判定用不到）
     elif WANT_IMAGES:
-        imgs = item.get("images") or []
-        if imgs:
-            for i, u in enumerate(imgs):
-                if isinstance(u, str):
-                    tasks.append({"kind": "image", "url": u, "suffix": f"_i{i + 1}"})
+        if isinstance(images, list) and images:
+            for i, u in enumerate(images):
+                if isinstance(u, dict):
+                    u = u.get("url")
+                if isinstance(u, str) and u:
+                    tasks.append({"kind": "image", "url": u, "suffix": f"_i{i+1}"})
         else:
-            img = item.get("displayUrl") or item.get("thumbnailUrl")
+            img = item.get("displayUrl") or item.get("display_url")
+            if not img:
+                im = item.get("image") or item.get("thumbnail")
+                if isinstance(im, dict):
+                    img = im.get("url")
+                elif isinstance(im, str):
+                    img = im
             if img:
                 tasks.append({"kind": "image", "url": img, "suffix": ""})
 
-    return tasks, code
+    return code, tasks
 
 
 # ------------------------------------------------------------------------------
-# 5. 下载 / 分辨率 / WebDAV
+# 4. 下载 / 分辨率 / WebDAV
 # ------------------------------------------------------------------------------
 def probe_resolution(path: Path) -> str:
     if not shutil.which("ffprobe"):
@@ -226,7 +256,6 @@ def probe_resolution(path: Path) -> str:
 
 
 def download(url: str, dest: Path, retries: int = 4) -> bool:
-    """下载带指数退避重试：FB CDN 个别节点会短暂 Network unreachable。"""
     last = ""
     for attempt in range(retries):
         try:
@@ -240,20 +269,19 @@ def download(url: str, dest: Path, retries: int = 4) -> bool:
                     for chunk in r.iter_content(chunk_size=1 << 20):
                         if chunk:
                             f.write(chunk)
-            size = dest.stat().st_size
-            if size == 0:
+            if dest.stat().st_size == 0:
                 last = "空文件"
                 time.sleep(2 ** attempt)
                 continue
             return True
         except Exception as e:
-            last = f"{type(e).__name__}"
+            last = type(e).__name__
             try:
                 dest.unlink()
             except Exception:
                 pass
             time.sleep(2 ** attempt)
-    log(f"  下载失败({retries}次重试后) {last}")
+    log(f"  下载失败({retries}次) {last}")
     return False
 
 
@@ -264,7 +292,7 @@ def webdav_put(local: Path, remote_name: str) -> bool:
             r = requests.put(url, data=f, auth=(WEBDAV_USER, WEBDAV_PASS), timeout=600)
         if r.status_code in (200, 201, 204):
             return True
-        log(f"  上传被拒 HTTP {r.status_code}: {r.text[:150]}")
+        log(f"  上传被拒 HTTP {r.status_code}: {r.text[:120]}")
         return False
     except Exception as e:
         log(f"  WebDAV 异常 {type(e).__name__}: {e}")
@@ -272,7 +300,7 @@ def webdav_put(local: Path, remote_name: str) -> bool:
 
 
 # ------------------------------------------------------------------------------
-# 6. 主流程
+# 5. 主流程
 # ------------------------------------------------------------------------------
 def main() -> int:
     log("=== Instagram 全类型归档开始 ===")
@@ -292,53 +320,48 @@ def main() -> int:
         return 2
 
     usage_before = apify_usage()
-    log(f"目标 @{username} | 上限 {MAX_PER_RUN} 条 | 单次调用封顶 ${RUN_CHARGE_CAP}")
+    est = MAX_PER_RUN * UNIT_PRICE
+    log(f"目标 @{username} | 上限 {MAX_PER_RUN} 条 | actor {APIFY_ACTOR}")
+    log(f"单价 ${UNIT_PRICE:.5f}/条 | 本批预估 ${est:.3f}")
     if usage_before:
         log(f"Apify 本月已用 ${usage_before['used']:.3f} / ${usage_before['limit']:.2f}")
 
     state = load_state()
     seen = set(state.get("seen", []))
 
-    rows: list[dict] = []
-    src = "none"
     items, err = apify_fetch(username, MAX_PER_RUN, RUN_CHARGE_CAP)
     if err:
         log(f"Apify 失败: {err}")
         ig_core.feishu_notify(f"[IG] Apify 调用失败\n{err}", FEISHU_WEBHOOK)
         return 1
-    src = "apify"
-    rows = items
-    log(f"列表来源 {src} | 候选 {len(rows)} 条")
 
-    fresh = [it for it in rows if (it.get("shortCode") or it.get("id") or "") not in seen]
-    log(f"去重后待处理: {len(fresh)} 条")
+    fresh = [it for it in items
+             if (it.get("shortCode") or it.get("code") or it.get("id") or "") not in seen]
+    log(f"候选 {len(items)} 条 | 去重后待处理 {len(fresh)} 条")
 
-    stats = {
-        "videos": 0, "images": 0, "posts": 0, "failed": 0, "skipped": 0,
-        "resolutions": {}, "bytes": 0,
-    }
-    est_spend = len(rows) * UNIT_PRICE
+    stats = {"posts": 0, "videos": 0, "images": 0,
+             "failed": 0, "skipped": 0, "resolutions": {}, "bytes": 0}
+    est_spend = len(items) * UNIT_PRICE
+
     tmpdir = Path(tempfile.mkdtemp(prefix="igdl-"))
     try:
         for item in fresh:
-            # 脚本级预算保险
             if est_spend > MAX_SPEND_USD:
-                log(f"⚠️ 估算花费 ${est_spend:.2f} 超过上限 ${MAX_SPEND_USD}，停止剩余处理")
+                log(f"⚠️ 估算 ${est_spend:.2f} 超上限 ${MAX_SPEND_USD}，停止")
                 break
 
-            tasks, code = split_item(item)
+            code, tasks = normalize_item(item)
             if not code or not tasks:
                 stats["skipped"] += 1
                 continue
 
             is_video = any(t["kind"] == "video" for t in tasks)
             subdir = "videos" if is_video else "images"
-            base = f"{username}_{code}"
             ok_any = False
 
             for t in tasks:
                 ext = "mp4" if t["kind"] == "video" else "jpg"
-                fn = f"{base}{t['suffix']}.{ext}"
+                fn = f"{username}_{code}{t['suffix']}.{ext}"
                 local = tmpdir / fn
                 if not download(t["url"], local):
                     stats["failed"] += 1
@@ -364,8 +387,7 @@ def main() -> int:
             if ok_any:
                 stats["posts"] += 1
                 seen.add(code)
-                log(f"[{code}] 完成（{'视频' if is_video else '图片'} {len(tasks)} 项）")
-            time.sleep(0.6)
+            time.sleep(0.4)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -375,15 +397,15 @@ def main() -> int:
     log(f"Run summary: Success {stats['posts']}, Videos {stats['videos']}, "
         f"Images {stats['images']}, Skipped {stats['skipped']}, Failed {stats['failed']}")
     log("分辨率分布: " + json.dumps(stats["resolutions"], ensure_ascii=False))
-    log(f"上传合计 {stats['bytes'] / 1024 / 1024:.1f} MB")
+    log(f"上传 {stats['bytes']/1024/1024:.1f} MB | 本批估算 ${est_spend:.3f}")
 
     usage_after = apify_usage()
     lines = [
-        "✅ IG 全量归档" if stats["failed"] == 0 else "⚠️ IG 归档有失败",
-        f"@{username} | 引擎 apify | 本批上限 {MAX_PER_RUN}",
+        "✅ IG 归档" if stats["failed"] == 0 else "⚠️ IG 归档有失败",
+        f"@{username} | {APIFY_ACTOR.split('~')[-1]} | 上限 {MAX_PER_RUN} 条",
         f"帖子 {stats['posts']} | 视频 {stats['videos']} | 图片 {stats['images']} | 失败 {stats['failed']}",
         f"分辨率: {', '.join(f'{k}:{v}' for k, v in stats['resolutions'].items()) or '无'}",
-        f"上传 {stats['bytes'] / 1024 / 1024:.1f} MB | 估算花费 ${est_spend:.3f}",
+        f"上传 {stats['bytes']/1024/1024:.1f} MB | 估算 ${est_spend:.3f}（单价 ${UNIT_PRICE:.5f}/条）",
     ]
     if usage_after:
         lines.append(f"Apify 本月 ${usage_after['used']:.3f}/${usage_after['limit']:.2f}")
