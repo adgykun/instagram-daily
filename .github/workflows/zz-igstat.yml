@@ -5,30 +5,31 @@ jobs:
   stat:
     runs-on: ubuntu-latest
     steps:
-      - name: webdav-codes
+      - name: root-files
         env:
           U: ${{ secrets.WEBDAV_URL }}
           N: ${{ secrets.WEBDAV_USER }}
           P: ${{ secrets.WEBDAV_PASS }}
         run: |
           python3 - <<'PY'
-          import os, base64, urllib.request, xml.etree.ElementTree as ET, re
+          import os, base64, urllib.request, urllib.parse, xml.etree.ElementTree as ET
           u=os.environ['U'].rstrip('/'); n=os.environ['N']; p=os.environ['P']
           auth=base64.b64encode((n+':'+p).encode()).decode()
           ns={'d':'DAV:'}
           body=b'<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/></d:prop></d:propfind>'
-          out=set()
-          for d in ('videos','images'):
-              req=urllib.request.Request(u+'/'+d+'/', data=body, method='PROPFIND', headers={'Authorization':'Basic '+auth,'Depth':'1','Content-Type':'application/xml'})
-              data=urllib.request.urlopen(req, timeout=120).read()
-              root=ET.fromstring(data)
-              for resp in root.findall('d:response', ns):
-                  href=resp.find('d:href', ns).text
-                  if href.endswith('/'): continue
-                  base=urllib.parse.unquote(href.rsplit('/',1)[-1])
-                  m=re.match(r'nadiia_fedoriak_([A-Za-z0-9_-]+?)(?:_i\d+)?\.(?:mp4|jpg)$', base)
-                  if m: out.add(m.group(1))
-                  else: print('UNMATCHED', base[:80])
-          print('CODES_COUNT=%d' % len(out))
-          print('CODES=' + ','.join(sorted(out)))
+          req=urllib.request.Request(u+'/', data=body, method='PROPFIND', headers={'Authorization':'Basic '+auth,'Depth':'1','Content-Type':'application/xml'})
+          root=ET.fromstring(urllib.request.urlopen(req, timeout=120).read())
+          files=[]; dirs=[]
+          for resp in root.findall('d:response', ns):
+              href=resp.find('d:href', ns).text
+              base=urllib.parse.unquote(href.rstrip('/').rsplit('/',1)[-1])
+              if resp.find('.//d:resourcetype/d:collection', ns) is not None: 
+                  if base: dirs.append(base)
+                  continue
+              ln=resp.find('.//d:getcontentlength', ns)
+              files.append((base, int(ln.text) if ln is not None and ln.text else 0))
+          print('ROOT_DIRS=%s' % dirs)
+          print('ROOT_FILES=%d' % len(files))
+          for f,s in files:
+              print('ROOTFILE %s %.1fMB' % (f, s/1048576.0))
           PY
