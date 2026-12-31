@@ -5,19 +5,22 @@ jobs:
   stat:
     runs-on: ubuntu-latest
     steps:
-      - name: ig-html
+      - name: apify-profile
+        env:
+          T: ${{ secrets.APIFY_TOKEN }}
         run: |
-          code=$(curl -sSL -m 40 -o /tmp/ig.html -w '%{http_code}' \
-            -H 'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' \
-            -H 'Accept-Language: en-US,en;q=0.9' \
-            'https://www.instagram.com/nadiia_fedoriak/')
-          echo "ig_html_http=$code size=$(wc -c < /tmp/ig.html)"
+          curl -sS -m 180 -X POST "https://api.apify.com/v2/acts/apify~instagram-profile-scraper/run-sync-get-dataset-items?token=$T" \
+            -H 'Content-Type: application/json' \
+            -d '{"usernames":["nadiia_fedoriak"]}' -o /tmp/prof.json -w 'http=%{http_code}\n' || true
           python3 - <<'PY'
-          import re
-          s=open('/tmp/ig.html',encoding='utf-8',errors='replace').read()
-          m=re.search(r'<meta[^>]+(?:property|name)="(?:og:description|description)"[^>]+content="([^"]+)"', s)
-          print('meta_desc:', (m.group(1) if m else 'NONE')[:200])
-          for pat in [r'"edge_owner_to_timeline_media":\{"count":(\d+)', r'([\d.,]+[KkMm]?)\s*[Pp]osts', r'"media_count":(\d+)', r'"post_count":(\d+)']:
-              mm=re.findall(pat, s)
-              print('pat', pat[:40], '->', mm[:5])
+          import json
+          try:
+              j=json.load(open('/tmp/prof.json'))
+          except Exception as e:
+              print('parse_fail', type(e).__name__, open('/tmp/prof.json',encoding='utf-8',errors='replace').read()[:200]); raise SystemExit
+          if isinstance(j,list):
+              for it in j:
+                  print('profile:', {k:it.get(k) for k in ('username','fullName','postsCount','followersCount','followsCount','highlightReelCount','isPrivate','isVerified')})
+          else:
+              print('resp_keys', list(j.keys())[:10], str(j)[:200])
           PY
